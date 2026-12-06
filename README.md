@@ -8,7 +8,7 @@ The Boss Round has 36 questions across four passage sets, one of them a paired s
 
 ## How it works
 
-Every answer comes with an explanation, and each wrong choice has a trap note that names the reasoning error it represents. Correct answers earn 10 XP, answers under pace earn 5 more, and completing a round earns a bonus. A 1.1 multiplier applies at a streak of three days or more. Category weighting starts from a 60 percent prior and shifts questions toward weaker categories as results come in.
+Every answer comes with an explanation, and each wrong choice has a trap note that names the reasoning error it represents. Correct answers earn 10 XP, answers under pace earn 5 more, and completing a round earns a bonus. A 1.1 multiplier applies at a streak of three days or more. The results screen shows an estimated ACT Reading scale score from 1 to 36. The raw score is scaled to the 27 scored questions of the enhanced ACT and converted with the table from ACT's published 2025-2026 practice test, so it is an estimate, not an official score. Category weighting starts from a 60 percent prior and shifts questions toward weaker categories as results come in.
 
 ## Privacy and data
 
