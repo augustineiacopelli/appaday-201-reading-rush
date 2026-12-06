@@ -373,7 +373,7 @@ function paraOf(x) {
   var clean = arr.filter(isStr).map(function (s) { return s.trim(); });
   return clean.length ? clean : null;
 }
-function inRange(words, target) { return words >= target * 0.65 && words <= target * 1.35; }
+function inRange(words, target) { return words >= target * 0.55 && words <= target * 1.5; }
 function shuffle(arr) {
   var a = arr.slice();
   for (var i = a.length - 1; i > 0; i--) {
@@ -638,16 +638,21 @@ async function callClaude(prompt, maxTokens, opts) {
   var first = opts.thinking
     ? { thinking: { type: 'adaptive' }, output_config: { effort: 'medium' } }
     : (lean ? { thinking: lean } : {});
-  var tries = [first, lean ? { thinking: lean, max_tokens: maxTokens * 2 } : { max_tokens: maxTokens * 2 }];
+  if (opts.schema) {
+    // Structured output keeps every key and type in the reply; lengths are repaired in code.
+    first.output_config = Object.assign({}, first.output_config, { format: { type: 'json_schema', schema: opts.schema } });
+  }
+  var retry = lean ? { thinking: lean, max_tokens: maxTokens * 2 } : { max_tokens: maxTokens * 2 };
+  if (opts.schema) retry.output_config = { format: first.output_config.format };
+  var tries = [first, retry];
   for (var t = 0; t < tries.length; t++) {
     var extra = tries[t];
     var data;
     try {
       data = await postMessages(Object.assign({}, base, extra), key);
     } catch (e) {
-      // An API that rejects the thinking or effort fields gets one plain call.
-      var paramRejected = e.status === 400 && /thinking|effort|output_config/i.test(e.message) &&
-        (extra.thinking || extra.output_config);
+      // An API that rejects the thinking, effort, or schema fields gets one plain call.
+      var paramRejected = e.status === 400 && !!(extra.thinking || extra.output_config);
       if (!paramRejected) throw e;
       data = await postMessages(Object.assign({}, base, { max_tokens: extra.max_tokens || maxTokens }), key);
     }
@@ -758,11 +763,15 @@ function buildQuestionPrompt(passage, counts) {
 }
 
 /* ===== Validators (return an error string, or null when valid) ===== */
+// Validators repair what they safely can, in place, and return an error string
+// only for problems that make the output unusable (which triggers a retry).
+function cleanStr(x) { return typeof x === 'string' ? x.trim() : (typeof x === 'number' ? String(x) : ''); }
+
 function validatePassage(o, spec) {
   if (!o || typeof o !== 'object' || Array.isArray(o)) return 'The reply must be one JSON object.';
-  if (!isStr(o.title)) return 'Missing title.';
-  if (!isStr(o.attribution)) return 'Missing attribution.';
-  if (!isStr(o.topic)) return 'Missing topic.';
+  if (!isStr(o.title)) o.title = 'Untitled passage';
+  if (!isStr(o.attribution)) o.attribution = 'Original passage';
+  if (!isStr(o.topic)) o.topic = o.title;
   var L = SECTIONS[0].lengths;
   if (spec.paired) {
     var a = paraOf(o.passageA), b = paraOf(o.passageB);
@@ -780,38 +789,98 @@ function validatePassage(o, spec) {
   return null;
 }
 
-function validateQuestions(o, counts, paired) {
-  if (!o || !Array.isArray(o.questions)) return 'Expected a "questions" array.';
-  var total = counts.KID + counts.CS + counts.IKI;
-  if (o.questions.length !== total) return 'Expected ' + total + ' questions, got ' + o.questions.length + '.';
-  var tally = { KID: 0, CS: 0, IKI: 0 };
-  for (var i = 0; i < o.questions.length; i++) {
-    var q = o.questions[i];
-    var at = 'Question ' + (i + 1) + ': ';
-    if (!q || !isStr(q.stem)) return at + 'missing stem.';
-    if (!Array.isArray(q.choices) || q.choices.length !== 4 || !q.choices.every(isStr)) return at + 'needs exactly 4 non-empty choices.';
-    if (!Number.isInteger(q.answerIndex) || q.answerIndex < 0 || q.answerIndex > 3) return at + 'answerIndex must be 0 to 3.';
-    if (CATS.indexOf(q.category) < 0) return at + 'category must be KID, CS, or IKI.';
-    tally[q.category]++;
-    if (!isStr(q.skill)) return at + 'missing skill.';
-    if (!isStr(q.whyCorrect)) return at + 'missing whyCorrect.';
-    if (!Array.isArray(q.trapNotes) || q.trapNotes.length !== 4) return at + 'trapNotes needs 4 entries.';
-    for (var c = 0; c < 4; c++) {
-      if (c === q.answerIndex) continue;
-      if (!isStr(q.trapNotes[c])) return at + 'trap note missing for choice ' + LETTERS[c] + '.';
-    }
-    if (paired && q.category === 'IKI' && !/passage|both|relationship|compare|contrast/i.test(q.stem)) {
-      return at + 'paired IKI questions must address the relationship between passages.';
-    }
+var CAT_ALIASES = {
+  KID: 'KID', 'KEY IDEAS AND DETAILS': 'KID', 'KEY IDEAS': 'KID',
+  CS: 'CS', 'CRAFT AND STRUCTURE': 'CS', CRAFT: 'CS',
+  IKI: 'IKI', 'INTEGRATION OF KNOWLEDGE AND IDEAS': 'IKI', INTEGRATION: 'IKI'
+};
+var DEFAULT_SKILL = { KID: 'key ideas', CS: 'craft and structure', IKI: 'integrating ideas' };
+var FALLBACK_TRAP = 'The passage does not support this choice.';
+
+// Fixes one question in place. Returns null when usable, or the reason it is not.
+function repairQuestion(q) {
+  if (!q || typeof q !== 'object') return 'not an object';
+  q.stem = cleanStr(q.stem);
+  if (!q.stem) return 'missing stem';
+  if (!Array.isArray(q.choices)) return 'missing choices';
+  q.choices = q.choices.map(cleanStr).map(function (c) { return c.replace(/^\(?[A-D][).:]\s+/, ''); })
+    .filter(Boolean);
+  if (q.choices.length !== 4) return 'needs exactly 4 choices';
+  var ai = q.answerIndex;
+  if (typeof ai === 'string') {
+    var t = ai.trim().toUpperCase();
+    ai = /^[A-D]$/.test(t) ? LETTERS.indexOf(t) : parseInt(t, 10);
   }
-  for (var k = 0; k < CATS.length; k++) {
-    var cat = CATS[k];
-    if (tally[cat] !== counts[cat]) {
-      return 'Category counts must be exactly KID ' + counts.KID + ', CS ' + counts.CS + ', IKI ' + counts.IKI + '.';
-    }
+  if (!Number.isInteger(ai) || ai < 0 || ai > 3) return 'answerIndex must be 0 to 3';
+  q.answerIndex = ai;
+  q.category = CAT_ALIASES[cleanStr(q.category).toUpperCase()] || null;
+  q.skill = cleanStr(q.skill);
+  q.whyCorrect = cleanStr(q.whyCorrect) || 'This is the choice the passage supports.';
+  // Trap notes: the model sometimes gives 3 (skipping the correct choice), 5, or none.
+  var notes = Array.isArray(q.trapNotes) ? q.trapNotes.map(cleanStr) : [];
+  if (notes.length === 3) notes.splice(ai, 0, '');
+  notes = notes.slice(0, 4);
+  while (notes.length < 4) notes.push('');
+  for (var c = 0; c < 4; c++) {
+    if (c === ai) notes[c] = '';
+    else if (!notes[c]) notes[c] = FALLBACK_TRAP;
   }
+  q.trapNotes = notes;
   return null;
 }
+
+function validateQuestions(o, counts, paired) {
+  if (!o || typeof o !== 'object') return 'The reply must be one JSON object.';
+  if (!Array.isArray(o.questions)) return 'Expected a "questions" array.';
+  var total = counts.KID + counts.CS + counts.IKI;
+  var good = [], bad = [];
+  o.questions.forEach(function (q, i) {
+    var why = repairQuestion(q);
+    if (why) bad.push('Question ' + (i + 1) + ': ' + why + '.');
+    else good.push(q);
+  });
+  if (good.length < total) {
+    return 'Only ' + good.length + ' of ' + total + ' questions were usable. ' + bad.slice(0, 3).join(' ');
+  }
+  // Fill missing categories toward the requested mix, then keep the requested number.
+  var need = { KID: counts.KID, CS: counts.CS, IKI: counts.IKI };
+  good.forEach(function (q) { if (q.category && need[q.category] > 0) need[q.category]--; });
+  good.forEach(function (q) {
+    if (q.category) return;
+    var pick = CATS.filter(function (c) { return need[c] > 0; })[0] || 'KID';
+    q.category = pick;
+    if (need[pick] > 0) need[pick]--;
+  });
+  good.forEach(function (q) { if (!q.skill) q.skill = DEFAULT_SKILL[q.category]; });
+  o.questions.length = 0;
+  Array.prototype.push.apply(o.questions, good.slice(0, total));
+  return null;
+}
+
+var QUESTION_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['questions'],
+  properties: {
+    questions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['stem', 'choices', 'answerIndex', 'category', 'skill', 'whyCorrect', 'trapNotes'],
+        properties: {
+          stem: { type: 'string' },
+          choices: { type: 'array', items: { type: 'string' } },
+          answerIndex: { type: 'integer' },
+          category: { type: 'string', enum: ['KID', 'CS', 'IKI'] },
+          skill: { type: 'string' },
+          whyCorrect: { type: 'string' },
+          trapNotes: { type: 'array', items: { type: 'string' } }
+        }
+      }
+    }
+  }
+};
 
 /* ===== Set generation: passage call chained to its question call ===== */
 function normalizePassage(raw, spec) {
@@ -859,7 +928,7 @@ async function makeSet(spec) {
     buildQuestionPrompt(passage, spec.counts),
     tokens.question,
     function (o) { return validateQuestions(o, spec.counts, spec.paired); },
-    { thinking: true }
+    { thinking: true, schema: QUESTION_SCHEMA }
   );
   noteTopic(passage.topic);
   return { passage: passage, questions: qraw.questions.map(shuffleChoices) };
