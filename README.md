@@ -16,6 +16,8 @@ Progress is stored only in this browser under the key readingrush.v1. Settings c
 
 ## Files
 
+Passages and questions are written by the Opus tier from `models.js` and calibrated to the real ACT: passages of about 650 to 800 words (paired passages about 400 each) in dense, college-level prose across the four ACT passage types, numbered paragraphs that question stems refer to, a mix weighted toward moderate and hard inference items, and ACT-style distractors. A full round costs more than a Sonnet round would; if your key cannot use Opus, the app falls back to Sonnet.
+
 The whole app is one file, `index.html`, with no build step. It loads `save.js`, `models.js`, and `keys.js` from the AppADay portal, plus Google Fonts.
 
 ## Portfolio

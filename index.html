@@ -146,6 +146,7 @@ h4{font-size:.9rem;margin:14px 0 4px;color:var(--accent-hi)}
 .act-est { display: flex; align-items: center; gap: 14px; margin: 12px 0; padding: 12px 14px; border: 1px solid var(--accent); border-radius: 12px; }
 .act-est p { margin: 4px 0 0; }
 .act-num { font-size: 2.4rem; font-weight: 700; color: var(--accent-hi); min-width: 2.4ch; text-align: center; }
+.pnum{display:inline-block;min-width:1.6em;margin-right:.4em;font-family:Inter,system-ui,sans-serif;font-size:.75rem;font-weight:700;color:var(--muted);vertical-align:.1em}
 </style>
 </head>
 <body>
@@ -304,13 +305,13 @@ var SECTIONS = [
       sets: [ { length: 'short', paired: false } ]
     },
     passageTypes: ['literary narrative', 'social science', 'humanities', 'natural science'],
-    lengths: { short: 450, long: 750, pairedEach: 350 },
+    lengths: { short: 650, long: 800, pairedEach: 400 },
     categories: {
       KID: { name: 'Key Ideas and Details', target: 0.58, min: 0.55, max: 0.60 },
       CS:  { name: 'Craft and Structure', target: 0.28, min: 0.25, max: 0.30 },
       IKI: { name: 'Integration of Knowledge and Ideas', target: 0.14, min: 0.13, max: 0.18 }
     },
-    tokens: { passage: 4000, question: 12000 }
+    tokens: { passage: 6000, question: 16000 }
   }
 ];
 
@@ -592,11 +593,11 @@ async function getApiKey() {
   try { return (await AppKeys.get()) || null; } catch (e) { return null; }
 }
 
-function modelId() {
+function modelId(tier) {
   if (!window.AppModels || typeof AppModels.id !== 'function') {
     throw new Error('The model list did not load. Reload the page.');
   }
-  return AppModels.id('sonnet');
+  return AppModels.id(tier || 'sonnet');
 }
 
 /* ===== Claude calls ===== */
@@ -632,18 +633,20 @@ async function callClaude(prompt, maxTokens, opts) {
   opts = opts || {};
   var key = apiKey;
   if (!key) throw new Error('No API key. Add one in Settings.');
-  var model = modelId();
+  var model = modelId(opts.tier);
   var lean = (window.AppModels && typeof AppModels.thinking === 'function') ? AppModels.thinking(model) : undefined;
   var base = { model: model, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] };
+  // Opus cannot turn thinking off (lean is undefined for it), so it is held to low effort instead.
+  var quiet = lean ? { thinking: lean } : { output_config: { effort: 'low' } };
   var first = opts.thinking
-    ? { thinking: { type: 'adaptive' }, output_config: { effort: 'medium' } }
-    : (lean ? { thinking: lean } : {});
+    ? { thinking: { type: 'adaptive' }, output_config: { effort: opts.effort || 'medium' } }
+    : (opts.effort ? { output_config: { effort: opts.effort } } : quiet);
   if (opts.schema) {
     // Structured output keeps every key and type in the reply; lengths are repaired in code.
     first.output_config = Object.assign({}, first.output_config, { format: { type: 'json_schema', schema: opts.schema } });
   }
-  var retry = lean ? { thinking: lean, max_tokens: maxTokens * 2 } : { max_tokens: maxTokens * 2 };
-  if (opts.schema) retry.output_config = { format: first.output_config.format };
+  var retry = Object.assign({ max_tokens: maxTokens * 2 }, quiet);
+  if (opts.schema) retry.output_config = Object.assign({}, retry.output_config, { format: first.output_config.format });
   var tries = [first, retry];
   for (var t = 0; t < tries.length; t++) {
     var extra = tries[t];
@@ -653,6 +656,10 @@ async function callClaude(prompt, maxTokens, opts) {
     } catch (e) {
       // An API that rejects the thinking, effort, or schema fields gets one plain call.
       var paramRejected = e.status === 400 && !!(extra.thinking || extra.output_config);
+      if (!paramRejected && opts.tier && opts.tier !== 'sonnet' && (e.status === 404 || e.status === 403)) {
+        console.warn('Model ' + model + ' unavailable (' + e.message + '); using Sonnet.');
+        return callClaude(prompt, maxTokens, Object.assign({}, opts, { tier: 'sonnet' }));
+      }
       if (!paramRejected) throw e;
       data = await postMessages(Object.assign({}, base, { max_tokens: extra.max_tokens || maxTokens }), key);
     }
@@ -703,12 +710,19 @@ async function callJSON(prompt, maxTokens, validator, opts) {
 }
 
 /* ===== Prompts ===== */
+var PASSAGE_STYLE = {
+  'literary narrative': 'Literary narrative: an excerpt from a literary short story, novel, or memoir in the style of contemporary literary fiction. Center a character at a moment of quiet tension or realization, told through scene, dialogue, memory, and interior thought. Let feelings, motives, and relationships emerge through subtext and detail rather than statement, and include at least one shift in time or perspective.',
+  'social science': 'Social science: an essay or article excerpt in the style of a serious book or long-form magazine piece on anthropology, economics, education, history, political science, psychology, or sociology. Present a thesis, cite (invented) studies or historical cases, weigh a competing view, and qualify the conclusion.',
+  'humanities': 'Humanities: a memoir or personal essay excerpt about art, music, architecture, dance, film, language, literature, philosophy, or a craft. Mix reflection, description, and argument; the author has a distinct voice and a nuanced, partly ambivalent attitude toward the subject.',
+  'natural science': 'Natural science: an excerpt in the style of a science book or feature article on biology, chemistry, physics, geology, astronomy, ecology, or medicine. Explain a phenomenon or a line of research with technical terms defined in context, describe how researchers reached a finding, note an unresolved question, and use cause-and-effect and comparison.'
+};
+
 function buildPassagePrompt(type, length, paired, recentTopics) {
   var L = SECTIONS[0].lengths;
   var shape = paired
-    ? 'Write two short passages, Passage A and Passage B, each about ' + L.pairedEach +
-      ' words. They should address one shared theme from two different perspectives or sources, so a reader can compare them.'
-    : 'Write one passage of about ' + (length === 'long' ? L.long : L.short) + ' words, in 4 to 7 paragraphs.';
+    ? 'Write two passages, Passage A and Passage B, each about ' + L.pairedEach +
+      ' words in 3 to 5 paragraphs, by two different (fictional) authors. They address one shared subject but differ in claim, emphasis, method, or attitude: they partly agree and partly disagree, so a reader must compare them closely. Give each a short label naming its author and angle.'
+    : 'Write one passage of about ' + (length === 'long' ? L.long : L.short) + ' words, in 5 to 8 paragraphs.';
   var avoid = recentTopics.length
     ? 'Do not use any of these recently used topics: ' + recentTopics.join('; ') + '.'
     : '';
@@ -716,43 +730,51 @@ function buildPassagePrompt(type, length, paired, recentTopics) {
     ? '{"title":"...","attribution":"...","type":"' + type + '","topic":"...","passageA":{"label":"...","paragraphs":["..."]},"passageB":{"label":"...","paragraphs":["..."]}}'
     : '{"title":"...","attribution":"...","type":"' + type + '","topic":"...","paragraphs":["..."]}';
   return [
-    'You are writing an original reading passage for a timed reading comprehension exam.',
-    'Passage type: ' + type + '.',
+    'You are writing an original passage for the Reading section of the ACT. It must match the length, density, and difficulty of a real ACT Reading passage, which is adapted from published college-level writing, not written for teenagers.',
+    PASSAGE_STYLE[type] || ('Passage type: ' + type + '.'),
     shape,
+    'Difficulty requirements: write for an educated adult reader. Use long, varied sentences with subordinate clauses, college-level vocabulary used precisely, and some figurative language. Keep the main idea implicit or qualified rather than announced in the first sentence. Include nuance a careless reader would miss: a concession, a shift in the author\'s or narrator\'s attitude, a detail whose significance appears only later, a claim the author attributes to others and then complicates. Do not summarize the point at the end, and do not explain things a strong reader should infer.',
     'The text must be original. The attribution must name a fictional author and an invented source title, for example "Lena Marrow, from the essay collection Tidewater Notes". It must not name any real publication or real living person.',
     'Do not reproduce, closely paraphrase, or imitate any published text. Do not quote or depict real living people.',
-    'Make the passage engaging, well organized, and at a challenging high school to first-year college level. Use plain text only: no markdown, no headings, no lists.',
+    'Use plain text only: no markdown, no headings, no lists.',
     avoid,
     'Return only one JSON object, with no markdown and no commentary, in this shape:',
     schema
   ].filter(Boolean).join('\n');
 }
 
+function numbered(paras) {
+  return paras.map(function (t, i) { return '[' + (i + 1) + '] ' + t; }).join('\n\n');
+}
+
 function passageText(p) {
   if (p.paired) {
     var a = p.passageA, b = p.passageB;
-    return 'PASSAGE A' + (a.label ? ' (' + a.label + ')' : '') + ':\n' + a.paragraphs.join('\n\n') +
-      '\n\nPASSAGE B' + (b.label ? ' (' + b.label + ')' : '') + ':\n' + b.paragraphs.join('\n\n');
+    return 'PASSAGE A' + (a.label ? ' (' + a.label + ')' : '') + ':\n' + numbered(a.paragraphs) +
+      '\n\nPASSAGE B' + (b.label ? ' (' + b.label + ')' : '') + ':\n' + numbered(b.paragraphs);
   }
-  return p.paragraphs.join('\n\n');
+  return numbered(p.paragraphs);
 }
 
 function buildQuestionPrompt(passage, counts) {
   var total = counts.KID + counts.CS + counts.IKI;
   return [
-    'You are writing reading comprehension questions for the passage below.',
+    'You are an experienced ACT Reading item writer. Write questions for the passage below that match the difficulty of the real ACT Reading test, where a student at the national average (a scale score around 20) answers only about half the questions correctly.',
     'Write exactly ' + total + ' multiple-choice questions: exactly ' + counts.KID + ' with category KID, ' +
       counts.CS + ' with category CS, and ' + counts.IKI + ' with category IKI.',
-    'Category meanings: KID = Key Ideas and Details (main idea, supporting details, what the text states or implies). ' +
-      'CS = Craft and Structure (word meaning in context, text organization, author purpose, tone, point of view). ' +
-      'IKI = Integration of Knowledge and Ideas (weighing claims, evidence, and reasoning, and connecting ideas' +
+    'Category meanings: KID = Key Ideas and Details (central idea, summarizing, sequence, cause and effect, comparisons, and inferences about what the text implies). ' +
+      'CS = Craft and Structure (word or phrase meaning in context, the function of a paragraph, sentence, or detail, how the passage is organized, the author\'s or narrator\'s purpose, tone, and point of view). ' +
+      'IKI = Integration of Knowledge and Ideas (weighing claims and evidence, distinguishing fact from opinion, and connecting ideas' +
       (passage.paired ? ' between Passage A and Passage B' : '') + ').',
     passage.paired
-      ? 'Every IKI question must ask about the relationship between Passage A and Passage B (agreement, contrast, or how one extends or challenges the other), and its stem must say so.'
-      : 'IKI questions should ask the reader to evaluate or connect the text claims, evidence, or reasoning.',
-    'Each question must be answerable from the passage alone. Give each question exactly four choices with exactly one correct answer. Make distractors plausible and similar in length to the correct answer. Vary the position of the correct answer.',
-    'For every wrong choice, write a trap note naming the specific reasoning error that choice represents. Use an empty string as the trap note for the correct choice.',
-    'Give a short skill label for each question, for example: central idea, inference, vocabulary in context, text structure, author purpose, comparing sources.',
+      ? 'Every IKI question must ask about the relationship between Passage A and Passage B (where they agree, where they differ, or how the author of one would likely respond to a claim in the other), and its stem must name both passages.'
+      : 'IKI questions should ask the reader to evaluate claims, evidence, or reasoning, or to connect ideas across distant parts of the passage.',
+    'Difficulty mix: about 2 in 10 questions straightforward (a stated detail, but worded differently from the passage), about 4 in 10 moderate, and about 4 in 10 hard. Hard questions require an inference across two or more paragraphs, a judgment about tone, purpose, or a character\'s unstated motive, or the meaning of a word with a less common sense in context. Include at least one main idea or central purpose question and at least one vocabulary in context question.',
+    'Write stems the ACT way: refer to places in the passage by paragraph number, as in "In the third paragraph (paragraph 3)" or "As it is used in paragraph 4, the word ... most nearly means". The paragraphs below are numbered in brackets for this purpose. Do not copy long phrases from the passage into the correct answer; paraphrase it so the answer cannot be found by matching words.',
+    'Write distractors the way the ACT does. Every wrong choice must be tempting to a reader who skimmed. Use these trap types: true according to the passage but not an answer to the question; uses words from the passage but distorts their meaning; too extreme or absolute (always, never, entirely) when the passage is qualified; right idea from the wrong paragraph or the wrong passage; reverses a cause and effect or a relationship; reasonable from outside knowledge but not supported by the passage; half right, half wrong. Never write an obviously silly or off-topic choice. All four choices must be similar in length, grammar, and level of detail, and the correct choice must not be the longest or most specific one more often than chance.',
+    'Self-check before you answer: for each question, confirm that a reader who has not read the passage could not pick the answer from general knowledge or from the choices alone, that exactly one choice is defensible from the text, and that at least two wrong choices would genuinely tempt a careless reader. Rewrite any question that fails. Spread the correct answer evenly across the four positions.',
+    'For every wrong choice, write a trap note naming the specific reasoning error that choice represents. Use an empty string as the trap note for the correct choice. In whyCorrect, cite the paragraph that supports the answer.',
+    'Give a short skill label for each question, for example: central idea, detail, inference, vocabulary in context, function of a paragraph, author purpose, tone, point of view, comparing passages.',
     'answerIndex is the zero-based index of the correct choice in choices.',
     'Return only one JSON object, with no markdown and no commentary, in this shape:',
     '{"questions":[{"stem":"...","choices":["...","...","...","..."],"answerIndex":0,"category":"KID","skill":"...","whyCorrect":"...","trapNotes":["","...","...","..."]}]}',
@@ -921,14 +943,15 @@ async function makeSet(spec) {
   var raw = await callJSON(
     buildPassagePrompt(spec.type, spec.length, spec.paired, store.recentTopics),
     tokens.passage,
-    function (o) { return validatePassage(o, spec); }
+    function (o) { return validatePassage(o, spec); },
+    { tier: 'opus' }
   );
   var passage = normalizePassage(raw, spec);
   var qraw = await callJSON(
     buildQuestionPrompt(passage, spec.counts),
     tokens.question,
     function (o) { return validateQuestions(o, spec.counts, spec.paired); },
-    { thinking: true, schema: QUESTION_SCHEMA }
+    { thinking: true, effort: 'high', tier: 'opus', schema: QUESTION_SCHEMA }
   );
   noteTopic(passage.topic);
   return { passage: passage, questions: qraw.questions.map(shuffleChoices) };
@@ -1145,6 +1168,11 @@ function setTab(name) {
 }
 
 /* ===== Rendering the test ===== */
+// Paragraph numbers on screen match the numbers question stems refer to.
+function paraNode(t, i) {
+  return h('p', { cls: 'passage' }, [h('span', { cls: 'pnum', text: String(i + 1) }), document.createTextNode(t)]);
+}
+
 function renderPassage(p) {
   var box = $('passagePanel');
   box.textContent = '';
@@ -1154,10 +1182,10 @@ function renderPassage(p) {
     [['Passage A', p.passageA], ['Passage B', p.passageB]].forEach(function (pair) {
       var label = pair[0] + (pair[1].label ? ': ' + pair[1].label : '');
       box.appendChild(h('h4', { cls: 'plabel', text: label }));
-      pair[1].paragraphs.forEach(function (t) { box.appendChild(h('p', { cls: 'passage', text: t })); });
+      pair[1].paragraphs.forEach(function (t, i) { box.appendChild(paraNode(t, i)); });
     });
   } else {
-    p.paragraphs.forEach(function (t) { box.appendChild(h('p', { cls: 'passage', text: t })); });
+    p.paragraphs.forEach(function (t, i) { box.appendChild(paraNode(t, i)); });
   }
 }
 
